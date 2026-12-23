@@ -1,8 +1,9 @@
-// api/index.js - MAGIC SCRIPTS AI BOT (Vercel Serverless)
+// api/index.js - MAGIC SCRIPTS AI BOT (Vercel Serverless - Interactions API)
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 
 // Build user's full name safely
 function getFullName(from) {
@@ -81,16 +82,37 @@ async function sendTelegramMessage(chatId, text, replyToMessageId, businessConne
   return res.ok;
 }
 
-// Ask Gemini AI with unrestricted topics, all-language support, and 404 model fallback
-async function askGemini(userMessage, fullName) {
-  const modelsToTry = [
-    GEMINI_MODEL,
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "gemini-flash-latest"
-  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
+// Extract text safely from Interactions API response
+function extractInteractionText(data) {
+  if (!data || typeof data !== "object") return "";
+  if (typeof data.output_text === "string" && data.output_text.trim()) {
+    return data.output_text.trim();
+  }
 
-  const systemPrompt = `
+  const list = Array.isArray(data.outputs)
+    ? data.outputs
+    : Array.isArray(data.output)
+      ? data.output
+      : [];
+
+  for (let i = list.length - 1; i >= 0; i--) {
+    const item = list[i];
+    if (!item) continue;
+    if (typeof item.text === "string" && item.text.trim()) return item.text.trim();
+    if (Array.isArray(item.content)) {
+      const joined = item.content
+        .map(c => (typeof c === "string" ? c : c?.text || ""))
+        .join("")
+        .trim();
+      if (joined) return joined;
+    }
+  }
+  return "";
+}
+
+// Ask Gemini via Interactions API (/v1beta/interactions)
+async function askGemini(userMessage, fullName) {
+  const systemInstruction = `
 You are MAGIC SCRIPTS AI BOT, a helpful, intelligent, and friendly AI assistant.
 The user's full name is "${fullName}". Address them naturally using their full name when appropriate.
 Always reply in the exact same language the user writes in (English, Urdu, Roman Urdu, Hindi, Arabic, Spanish, or any other language).
@@ -98,48 +120,30 @@ Answer any question or conversation topic freely, clearly, and naturally like a 
 Keep replies well-structured, concise, and easy to read on Telegram.
 `.trim();
 
-  const body = {
-    system_instruction: {
-      parts: [{ text: systemPrompt }]
-    },
-    contents: [
-      {
-        role: "user",
-        parts: [{ text: userMessage }]
-      }
-    ],
-    generationConfig: {
-      temperature: 0.7,
-      maxOutputTokens: 800
-    }
+  const payload = {
+    model: GEMINI_MODEL,
+    system_instruction: systemInstruction,
+    input: userMessage
   };
 
-  let lastErr = null;
+  const res = await fetch(INTERACTIONS_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": GEMINI_API_KEY
+    },
+    body: JSON.stringify(payload)
+  });
 
-  for (const model of modelsToTry) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-      return reply || `Sorry ${fullName}, I could not generate a reply right now. Please try again.`;
-    }
-
+  if (!res.ok) {
     const errText = await res.text();
-    console.error(`Gemini API error (${model}):`, res.status, errText);
-    lastErr = new Error(`Gemini error ${res.status}`);
-
-    if (res.status !== 404) {
-      throw lastErr;
-    }
+    console.error("Interactions API error:", res.status, errText);
+    throw new Error(`Interactions error ${res.status}`);
   }
 
-  throw lastErr || new Error("Gemini error 404");
+  const data = await res.json();
+  const reply = extractInteractionText(data);
+  return reply || `Sorry ${fullName}, I could not generate a reply right now. Please try again.`;
 }
 
 export default async function handler(req, res) {
@@ -148,6 +152,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: "MAGIC SCRIPTS AI BOT",
+      endpoint: INTERACTIONS_URL,
       model: GEMINI_MODEL
     });
   }
