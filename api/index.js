@@ -2,7 +2,7 @@
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 
 // Build user's full name safely
 function getFullName(from) {
@@ -81,9 +81,14 @@ async function sendTelegramMessage(chatId, text, replyToMessageId, businessConne
   return res.ok;
 }
 
-// Ask Gemini AI with unrestricted topics & all-language support
+// Ask Gemini AI with unrestricted topics, all-language support, and 404 model fallback
 async function askGemini(userMessage, fullName) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const modelsToTry = [
+    GEMINI_MODEL,
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-flash-latest"
+  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
 
   const systemPrompt = `
 You are MAGIC SCRIPTS AI BOT, a helpful, intelligent, and friendly AI assistant.
@@ -109,21 +114,32 @@ Keep replies well-structured, concise, and easy to read on Telegram.
     }
   };
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
-  });
+  let lastErr = null;
 
-  if (!res.ok) {
+  for (const model of modelsToTry) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+      return reply || `Sorry ${fullName}, I could not generate a reply right now. Please try again.`;
+    }
+
     const errText = await res.text();
-    console.error("Gemini API error:", res.status, errText);
-    throw new Error(`Gemini error ${res.status}`);
+    console.error(`Gemini API error (${model}):`, res.status, errText);
+    lastErr = new Error(`Gemini error ${res.status}`);
+
+    if (res.status !== 404) {
+      throw lastErr;
+    }
   }
 
-  const data = await res.json();
-  const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-  return reply || `Sorry ${fullName}, I could not generate a reply right now. Please try again.`;
+  throw lastErr || new Error("Gemini error 404");
 }
 
 export default async function handler(req, res) {
