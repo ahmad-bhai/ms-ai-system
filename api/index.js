@@ -1,19 +1,22 @@
-// api/index.js - MAGIC SCRIPTS AI BOT (Clean, Fast, Exact Models)
+// api/index.js - MAGIC SCRIPTS AI BOT (Fast, Plain Text, Image Gen/Edit, Edit-Msg, Commands)
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const CONFIGURED_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash").trim();
+const TEXT_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+const IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || "gemini-2.5-flash-image").trim();
 
 const seenUpdates = new Map();
+const chatHistory = new Map();
+const stats = { messages: 0, images: 0, edits: 0 };
 
-function isDuplicateUpdate(updateId) {
-  if (!updateId) return false;
+function isDuplicateUpdate(key) {
+  if (!key) return false;
   const now = Date.now();
   for (const [k, ts] of seenUpdates.entries()) {
-    if (now - ts > 5 * 60 * 1000) seenUpdates.delete(k);
+    if (now - ts > 3 * 60 * 1000) seenUpdates.delete(k);
   }
-  if (seenUpdates.has(updateId)) return true;
-  seenUpdates.set(updateId, now);
+  if (seenUpdates.has(key)) return true;
+  seenUpdates.set(key, now);
   return false;
 }
 
@@ -23,28 +26,44 @@ function getFullName(from) {
   return parts.length ? parts.join(" ") : (from.username || "Friend");
 }
 
-function detectChatAction(msg) {
-  if (msg.photo) return "upload_photo";
-  if (msg.video) return "upload_video";
-  if (msg.voice || msg.audio) return "upload_voice";
-  if (msg.video_note) return "upload_video_note";
-  if (msg.document) return "upload_document";
-
-  const text = (msg.text || msg.caption || "").toLowerCase();
-  if (/(photo|image|picture|pic|tasveer|tasvir)/i.test(text)) return "upload_photo";
-  if (/(video|clip|reel|short)/i.test(text)) return "upload_video";
-  if (/(voice|audio|sound|song|music|mp3)/i.test(text)) return "upload_voice";
-  if (/(video note|circle video|round video)/i.test(text)) return "upload_video_note";
-  if (/(file|pdf|doc|document|zip|script)/i.test(text)) return "upload_document";
-  return "typing";
+function stripFormatting(text) {
+  return String(text || "")
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/__(.*?)__/g, "$1")
+    .replace(/~~(.*?)~~/g, "$1")
+    .replace(/`{1,3}(.*?)`{1,3}/gs, "$1")
+    .replace(/^#{1,6}\s*/gm, "")
+    .replace(/\*/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
-async function tgCall(method, payload) {
+function pushHistory(chatId, role, text) {
+  if (!chatId || !text) return;
+  const arr = chatHistory.get(chatId) || [];
+  arr.push({ role, text: text.slice(0, 800) });
+  if (arr.length > 8) arr.splice(0, arr.length - 8);
+  chatHistory.set(chatId, arr);
+}
+
+async function tgFormCall(method, fields) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined && v !== null) form.append(k, v);
+  }
+  return fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(15000)
+  });
+}
+
+async function tgJsonCall(method, payload) {
   return fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(10000)
   });
 }
 
@@ -52,111 +71,164 @@ async function sendChatAction(chatId, action, businessConnectionId) {
   try {
     const payload = { chat_id: chatId, action };
     if (businessConnectionId) payload.business_connection_id = businessConnectionId;
-    await tgCall("sendChatAction", payload);
+    await tgJsonCall("sendChatAction", payload);
   } catch (_) {}
 }
 
-async function sendTelegramMessage(chatId, text, replyToMessageId, businessConnectionId) {
-  const payload = {
-    chat_id: chatId,
-    text: String(text || "").slice(0, 4000)
-  };
+async function sendReply(chatId, text, replyToMessageId, businessConnectionId) {
+  const clean = stripFormatting(text).slice(0, 4000) || "Done.";
+  const payload = { chat_id: chatId, text: clean };
   if (replyToMessageId) {
-    payload.reply_parameters = {
-      message_id: replyToMessageId,
-      allow_sending_without_reply: true
-    };
+    payload.reply_parameters = { message_id: replyToMessageId, allow_sending_without_reply: true };
   }
   if (businessConnectionId) payload.business_connection_id = businessConnectionId;
-
-  const res = await tgCall("sendMessage", payload);
-  if (!res.ok) {
-    console.error("sendMessage error:", res.status, await res.text());
-  }
-  return res.ok;
+  const res = await tgJsonCall("sendMessage", payload);
+  if (!res.ok) console.error("sendMessage error:", res.status, await res.text());
 }
 
-async function tryGenerateContent(model, systemInstruction, userMessage) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+async function sendPhotoBuffer(chatId, buffer, mimeType, caption, replyToMessageId, businessConnectionId) {
+  const ext = (mimeType || "image/png").includes("jpeg") ? "jpg" : "png";
+  const blob = new Blob([buffer], { type: mimeType || "image/png" });
+  const fields = {
+    chat_id: String(chatId),
+    photo: blob
+  };
+  const cleanCaption = stripFormatting(caption || "").slice(0, 1000);
+  if (cleanCaption) fields.caption = cleanCaption;
+  if (replyToMessageId) fields.reply_to_message_id = String(replyToMessageId);
+  if (businessConnectionId) fields.business_connection_id = String(businessConnectionId);
+
+  const res = await tgFormCall("sendPhoto", fields);
+  if (!res.ok) console.error("sendPhoto error:", res.status, await res.text());
+}
+
+async function downloadTelegramFile(fileId) {
+  const infoRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`, {
+    signal: AbortSignal.timeout(8000)
+  });
+  const info = await infoRes.json();
+  const filePath = info?.result?.file_path;
+  if (!filePath) return null;
+
+  const fileRes = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${filePath}`, {
+    signal: AbortSignal.timeout(12000)
+  });
+  if (!fileRes.ok) return null;
+  const arrBuf = await fileRes.arrayBuffer();
+  const mimeType = filePath.endsWith(".jpg") || filePath.endsWith(".jpeg") ? "image/jpeg" : "image/png";
+  return { buffer: Buffer.from(arrBuf), mimeType };
+}
+
+async function generateOrEditImage(prompt, sourceImage, fullName) {
+  const parts = [];
+  if (sourceImage) {
+    parts.push({
+      inlineData: {
+        mimeType: sourceImage.mimeType,
+        data: sourceImage.buffer.toString("base64")
+      }
+    });
+    parts.push({ text: `Edit this image cleanly: ${prompt}` });
+  } else {
+    parts.push({ text: `Create a clean, high-quality image: ${prompt}` });
+  }
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(IMAGE_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts }],
+      generationConfig: { responseModalities: ["TEXT", "IMAGE"] }
+    }),
+    signal: AbortSignal.timeout(25000)
+  });
+
+  if (!res.ok) {
+    throw new Error(`Image API ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
+
+  const data = await res.json();
+  const outParts = data?.candidates?.[0]?.content?.parts || [];
+  let imagePart = null;
+  let noteText = "";
+
+  for (const p of outParts) {
+    if (p.inlineData?.data && !imagePart) imagePart = p.inlineData;
+    if (p.text) noteText += p.text + " ";
+  }
+
+  if (!imagePart) {
+    return { ok: false, text: `Sorry ${fullName}, image could not be generated right now.` };
+  }
+
+  return {
+    ok: true,
+    buffer: Buffer.from(imagePart.data, "base64"),
+    mimeType: imagePart.mimeType || "image/png",
+    caption: stripFormatting(noteText) || `MAGIC SCRIPTS AI BOT — ${fullName}`
+  };
+}
+
+async function askTextAI(chatId, prompt, fullName, isEdited) {
+  const history = chatHistory.get(chatId) || [];
+  const contents = history.map(h => ({
+    role: h.role === "assistant" ? "model" : "user",
+    parts: [{ text: h.text }]
+  }));
+  contents.push({
+    role: "user",
+    parts: [{ text: isEdited ? `[User edited their message] ${prompt}` : prompt }]
+  });
+
+  const systemInstruction = [
+    "You are MAGIC SCRIPTS AI BOT.",
+    `User full name: "${fullName}". Address them naturally by full name when appropriate.`,
+    "Reply in the exact same language the user uses (Roman Urdu, Urdu, English, Hindi, Arabic, etc.).",
+    "Never use markdown symbols like **, *, `, #, or ~~. Write clean plain text only.",
+    "Be fast, clear, and concise."
+  ].join(" ");
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(TEXT_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       system_instruction: { parts: [{ text: systemInstruction }] },
-      contents: [{ role: "user", parts: [{ text: userMessage }] }],
-      generationConfig: {
-        temperature: 0.7,
-        maxOutputTokens: 800
-      }
+      contents,
+      generationConfig: { temperature: 0.65, maxOutputTokens: 550 }
     }),
     signal: AbortSignal.timeout(12000)
   });
 
   if (!res.ok) {
-    const txt = await res.text();
-    const err = new Error(`GenerateContent ${res.status} (${model}): ${txt.slice(0, 200)}`);
-    err.status = res.status;
-    throw err;
+    throw new Error(`Text API ${res.status}: ${(await res.text()).slice(0, 200)}`);
   }
 
   const data = await res.json();
-  return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
-}
-
-async function askGemini(userMessage, fullName) {
-  const systemInstruction = `
-You are MAGIC SCRIPTS AI BOT, a helpful, intelligent, and friendly AI assistant.
-The user's full name is "${fullName}". Address them naturally using their full name when appropriate.
-Always reply in the exact same language the user writes in (English, Urdu, Roman Urdu, Hindi, Arabic, Spanish, or any other language).
-Answer any question or conversation topic freely, clearly, and naturally like a smart AI assistant.
-Keep replies well-structured, concise, and easy to read on Telegram.
-`.trim();
-
-  // Exact text chat models verified from your API key's ListModels response
-  const candidates = [
-    CONFIGURED_MODEL,
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest"
-  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
-
-  let lastErr = null;
-  for (const model of candidates) {
-    try {
-      const text = await tryGenerateContent(model, systemInstruction, userMessage);
-      if (text) return text;
-    } catch (err) {
-      lastErr = err;
-      console.error(err.message);
-    }
+  const reply = stripFormatting(data?.candidates?.[0]?.content?.parts?.[0]?.text || "");
+  if (reply) {
+    pushHistory(chatId, "user", prompt);
+    pushHistory(chatId, "assistant", reply);
   }
-
-  throw lastErr || new Error("No Gemini model responded");
+  return reply || `Sorry ${fullName}, please try again.`;
 }
 
 export default async function handler(req, res) {
   if (req.method === "GET") {
-    return res.status(200).json({
-      ok: true,
-      service: "MAGIC SCRIPTS AI BOT",
-      model: CONFIGURED_MODEL
-    });
+    return res.status(200).json({ ok: true, bot: "MAGIC SCRIPTS AI BOT", model: TEXT_MODEL, imageModel: IMAGE_MODEL });
   }
-  if (req.method !== "POST") {
-    return res.status(405).json({ ok: false, error: "Method not allowed" });
-  }
-  if (!BOT_TOKEN || !GEMINI_API_KEY) {
-    return res.status(200).json({ ok: false, error: "Server env missing" });
-  }
+  if (req.method !== "POST") return res.status(405).json({ ok: false });
+  if (!BOT_TOKEN || !GEMINI_API_KEY) return res.status(200).json({ ok: false });
 
   try {
     const update = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-    if (isDuplicateUpdate(update?.update_id)) {
-      return res.status(200).json({ ok: true, dedup: true });
-    }
-
-    const msg = update?.message || update?.business_message;
+    const isEdited = Boolean(update?.edited_message || update?.edited_business_message);
+    const msg = update?.message || update?.edited_message || update?.business_message || update?.edited_business_message;
     if (!msg || msg.from?.is_bot) return res.status(200).json({ ok: true });
+
+    const dedupeKey = `${update.update_id}:${msg.edit_date || 0}`;
+    if (isDuplicateUpdate(dedupeKey)) return res.status(200).json({ ok: true, dedup: true });
 
     const chatId = msg.chat?.id;
     const messageId = msg.message_id;
@@ -165,31 +237,101 @@ export default async function handler(req, res) {
     const rawText = (msg.text || msg.caption || "").trim();
     if (!chatId) return res.status(200).json({ ok: true });
 
-    await sendChatAction(chatId, detectChatAction(msg), businessConnectionId);
+    stats.messages += 1;
 
     if (rawText === "/start") {
-      await sendTelegramMessage(
+      await sendChatAction(chatId, "typing", businessConnectionId);
+      await sendReply(
         chatId,
-        `Welcome ${fullName}!\n\nI am MAGIC SCRIPTS AI BOT. You can ask me anything in any language and I will reply right away.`,
+        `Welcome ${fullName}!\n\nI am MAGIC SCRIPTS AI BOT. Ask me anything in any language, generate/edit photos, or edit your message for a fresh reply.\n\nType /help for commands.`,
         messageId,
         businessConnectionId
       );
       return res.status(200).json({ ok: true });
     }
 
-    let promptText = rawText;
-    if (!promptText) {
-      if (msg.photo) promptText = "The user sent a photo without a caption.";
-      else if (msg.video) promptText = "The user sent a video without a caption.";
-      else if (msg.voice) promptText = "The user sent a voice message.";
-      else if (msg.audio) promptText = "The user sent an audio file.";
-      else if (msg.video_note) promptText = "The user sent a video note.";
-      else if (msg.document) promptText = "The user sent a document/file.";
-      else return res.status(200).json({ ok: true });
+    if (rawText === "/help") {
+      await sendReply(
+        chatId,
+        `MAGIC SCRIPTS AI BOT Commands:\n/start - Welcome\n/help - Commands list\n/img <prompt> - Generate image\n/edit <prompt> - Edit photo (send photo with caption or reply to photo)\n/clear - Reset chat memory\n/stats - Session stats`,
+        messageId,
+        businessConnectionId
+      );
+      return res.status(200).json({ ok: true });
     }
 
-    const reply = await askGemini(promptText, fullName);
-    await sendTelegramMessage(chatId, reply, messageId, businessConnectionId);
+    if (rawText === "/clear") {
+      chatHistory.delete(chatId);
+      await sendReply(chatId, `Chat memory cleared, ${fullName}.`, messageId, businessConnectionId);
+      return res.status(200).json({ ok: true });
+    }
+
+    if (rawText === "/model") {
+      await sendReply(chatId, `Text: ${TEXT_MODEL}\nImage: ${IMAGE_MODEL}`, messageId, businessConnectionId);
+      return res.status(200).json({ ok: true });
+    }
+
+    if (rawText === "/stats") {
+      await sendReply(
+        chatId,
+        `Messages: ${stats.messages}\nImages: ${stats.images}\nEdits: ${stats.edits}`,
+        messageId,
+        businessConnectionId
+      );
+      return res.status(200).json({ ok: true });
+    }
+
+    // Image Edit flow (photo + caption or replying to a photo)
+    const replyPhoto = msg.reply_to_message?.photo;
+    const currentPhoto = msg.photo;
+    const editMatch = rawText.match(/^\/edit(?:\s+(.*))?$/i) || (currentPhoto && /^(edit|change|remove|add|fix|replace)\b/i.test(rawText) ? [rawText, rawText] : null);
+
+    if (editMatch && (currentPhoto || replyPhoto)) {
+      await sendChatAction(chatId, "upload_photo", businessConnectionId);
+      const photoArr = currentPhoto || replyPhoto;
+      const bestPhoto = photoArr[photoArr.length - 1];
+      const fileData = await downloadTelegramFile(bestPhoto.file_id);
+      const prompt = (editMatch[1] || rawText || "Enhance this photo").trim();
+
+      if (fileData) {
+        const result = await generateOrEditImage(prompt, fileData, fullName);
+        if (result.ok) {
+          stats.edits += 1;
+          await sendPhotoBuffer(chatId, result.buffer, result.mimeType, result.caption, messageId, businessConnectionId);
+          return res.status(200).json({ ok: true });
+        }
+        await sendReply(chatId, result.text, messageId, businessConnectionId);
+        return res.status(200).json({ ok: true });
+      }
+    }
+
+    // Image Generate flow (/img or natural request)
+    const imgMatch = rawText.match(/^\/img(?:\s+(.*))?$/i);
+    const naturalImg = /^(generate|create|draw|make)\s+(an?\s+)?(image|photo|picture|logo|pic|tasveer)\b/i.test(rawText);
+    if (imgMatch || naturalImg) {
+      const prompt = (imgMatch ? imgMatch[1] : rawText).trim();
+      if (!prompt) {
+        await sendReply(chatId, `Please write what to draw, ${fullName}. Example: /img neon magic logo`, messageId, businessConnectionId);
+        return res.status(200).json({ ok: true });
+      }
+      await sendChatAction(chatId, "upload_photo", businessConnectionId);
+      const result = await generateOrEditImage(prompt, null, fullName);
+      if (result.ok) {
+        stats.images += 1;
+        await sendPhotoBuffer(chatId, result.buffer, result.mimeType, result.caption, messageId, businessConnectionId);
+        return res.status(200).json({ ok: true });
+      }
+      await sendReply(chatId, result.text, messageId, businessConnectionId);
+      return res.status(200).json({ ok: true });
+    }
+
+    // Normal / Edited text chat
+    await sendChatAction(chatId, "typing", businessConnectionId);
+    const promptText = rawText || (msg.photo ? "User sent a photo." : msg.voice ? "User sent a voice note." : msg.document ? "User sent a file." : "");
+    if (!promptText) return res.status(200).json({ ok: true });
+
+    const reply = await askTextAI(chatId, promptText, fullName, isEdited);
+    await sendReply(chatId, reply, messageId, businessConnectionId);
     return res.status(200).json({ ok: true });
   } catch (err) {
     console.error("Webhook error:", err);
