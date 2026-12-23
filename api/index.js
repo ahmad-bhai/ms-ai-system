@@ -1,9 +1,8 @@
-// api/index.js - MAGIC SCRIPTS AI BOT (Fast, Timeout-Safe, Interactions + Fallback)
+// api/index.js - MAGIC SCRIPTS AI BOT (Clean, Fast, Exact Models)
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-const INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const CONFIGURED_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash").trim();
 
 const seenUpdates = new Map();
 
@@ -41,13 +40,12 @@ function detectChatAction(msg) {
 }
 
 async function tgCall(method, payload) {
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+  return fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8000)
   });
-  return res;
 }
 
 async function sendChatAction(chatId, action, businessConnectionId) {
@@ -78,46 +76,6 @@ async function sendTelegramMessage(chatId, text, replyToMessageId, businessConne
   return res.ok;
 }
 
-function extractInteractionText(data) {
-  if (!data || typeof data !== "object") return "";
-  if (typeof data.output_text === "string" && data.output_text.trim()) return data.output_text.trim();
-  const list = Array.isArray(data.outputs) ? data.outputs : Array.isArray(data.output) ? data.output : [];
-  for (let i = list.length - 1; i >= 0; i--) {
-    const item = list[i];
-    if (!item) continue;
-    if (typeof item.text === "string" && item.text.trim()) return item.text.trim();
-    if (Array.isArray(item.content)) {
-      const joined = item.content.map(c => (typeof c === "string" ? c : c?.text || "")).join("").trim();
-      if (joined) return joined;
-    }
-  }
-  return "";
-}
-
-async function tryInteractions(model, systemInstruction, userMessage) {
-  const res = await fetch(INTERACTIONS_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": GEMINI_API_KEY
-    },
-    body: JSON.stringify({
-      model,
-      system_instruction: systemInstruction,
-      input: userMessage
-    }),
-    signal: AbortSignal.timeout(12000)
-  });
-
-  if (!res.ok) {
-    const txt = await res.text();
-    const err = new Error(`Interactions ${res.status}: ${txt.slice(0, 200)}`);
-    err.status = res.status;
-    throw err;
-  }
-  return extractInteractionText(await res.json());
-}
-
 async function tryGenerateContent(model, systemInstruction, userMessage) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
   const res = await fetch(url, {
@@ -126,17 +84,21 @@ async function tryGenerateContent(model, systemInstruction, userMessage) {
     body: JSON.stringify({
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents: [{ role: "user", parts: [{ text: userMessage }] }],
-      generationConfig: { temperature: 0.7, maxOutputTokens: 800 }
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 800
+      }
     }),
     signal: AbortSignal.timeout(12000)
   });
 
   if (!res.ok) {
     const txt = await res.text();
-    const err = new Error(`GenerateContent ${res.status}: ${txt.slice(0, 200)}`);
+    const err = new Error(`GenerateContent ${res.status} (${model}): ${txt.slice(0, 200)}`);
     err.status = res.status;
     throw err;
   }
+
   const data = await res.json();
   return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
 }
@@ -150,23 +112,35 @@ Answer any question or conversation topic freely, clearly, and naturally like a 
 Keep replies well-structured, concise, and easy to read on Telegram.
 `.trim();
 
-  // 1) Try Interactions API with configured model
-  try {
-    const text = await tryInteractions(GEMINI_MODEL, systemInstruction, userMessage);
-    if (text) return text;
-  } catch (err) {
-    console.error("Interactions failed:", err.message);
+  // Exact text chat models verified from your API key's ListModels response
+  const candidates = [
+    CONFIGURED_MODEL,
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest"
+  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
+
+  let lastErr = null;
+  for (const model of candidates) {
+    try {
+      const text = await tryGenerateContent(model, systemInstruction, userMessage);
+      if (text) return text;
+    } catch (err) {
+      lastErr = err;
+      console.error(err.message);
+    }
   }
 
-  // 2) Single fast fallback to generateContent (no 4-model retry storm)
-  const fallbackModel = GEMINI_MODEL.startsWith("gemini-") ? GEMINI_MODEL : "gemini-2.5-flash";
-  const text = await tryGenerateContent(fallbackModel, systemInstruction, userMessage);
-  return text || `Sorry ${fullName}, I could not generate a reply right now.`;
+  throw lastErr || new Error("No Gemini model responded");
 }
 
 export default async function handler(req, res) {
   if (req.method === "GET") {
-    return res.status(200).json({ ok: true, service: "MAGIC SCRIPTS AI BOT", model: GEMINI_MODEL });
+    return res.status(200).json({
+      ok: true,
+      service: "MAGIC SCRIPTS AI BOT",
+      model: CONFIGURED_MODEL
+    });
   }
   if (req.method !== "POST") {
     return res.status(405).json({ ok: false, error: "Method not allowed" });
