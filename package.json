@@ -1,0 +1,8 @@
+{
+  "name": "magic-scripts-ai-bot",
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  }
+}
