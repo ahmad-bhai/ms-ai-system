@@ -1,4 +1,4 @@
-// api/index.js - MAGIC SCRIPTS AI BOT (Edit-in-Place, Vision Analysis, Img Gen/Edit, Voice Analysis & TTS)
+// api/index.js - MAGIC SCRIPTS AI BOT (Telegram HTML Formatting, Emojis, Edit-in-Place, Vision, Img, Voice)
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -28,22 +28,94 @@ function getFullName(from) {
   return parts.length ? parts.join(" ") : (from.username || "Friend");
 }
 
-function stripFormatting(text) {
+function escapeHtml(text) {
   return String(text || "")
-    .replace(/\*\*(.*?)\*\*/g, "$1")
-    .replace(/__(.*?)__/g, "$1")
-    .replace(/~~(.*?)~~/g, "$1")
-    .replace(/`{1,3}(.*?)`{1,3}/gs, "$1")
-    .replace(/^#{1,6}\s*/gm, "")
-    .replace(/\*/g, "")
-    .replace(/\n{3,}/g, "\n\n")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function mentionHtml(from) {
+  const name = escapeHtml(getFullName(from));
+  if (from?.id) return `<a href="tg://user?id=${from.id}">${name}</a>`;
+  return from?.username ? `@${escapeHtml(from.username)}` : name;
+}
+
+// Convert markdown-ish remnants to HTML, keep allowed Telegram HTML tags, and balance open tags
+function sanitizeTelegramHtml(input) {
+  let s = String(input || "").trim();
+
+  // Convert common markdown if model slips
+  s = s
+    .replace(/```([\s\S]*?)```/g, (_, c) => `<pre>${escapeHtml(c.trim())}</pre>`)
+    .replace(/`([^`\n]+)`/g, (_, c) => `<code>${escapeHtml(c)}</code>`)
+    .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+    .replace(/~~([^~\n]+)~~/g, "<s>$1</s>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2">$1</a>');
+
+  // Protect allowed tags with placeholders
+  const tokens = [];
+  const protect = (html) => {
+    const id = `@@TGTOK${tokens.length}@@`;
+    tokens.push(html);
+    return id;
+  };
+
+  s = s.replace(/<a\s+href="(https?:\/\/[^"\s<>]+|tg:\/\/user\?id=\d+)"\s*>([\s\S]*?)<\/a>/gi, (_, href, label) =>
+    protect(`<a href="${href}">${label}</a>`)
+  );
+
+  const allowedTags = ["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "blockquote", "tg-spoiler"];
+  const tagRegex = new RegExp(`<(/?)(${allowedTags.join("|")})(?:\\s+[^>]*)?>`, "gi");
+  s = s.replace(tagRegex, (match, slash, tag) => {
+    const lower = tag.toLowerCase();
+    const norm = lower === "strong" ? "b" : lower === "em" ? "i" : lower === "ins" ? "u" : (lower === "strike" || lower === "del") ? "s" : lower;
+    return protect(`<${slash ? "/" : ""}${norm}>`);
+  });
+
+  // Escape any remaining raw < or > so Telegram never throws 400
+  s = s.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  // Restore tokens
+  s = s.replace(/@@TGTOK(\d+)@@/g, (_, i) => tokens[Number(i)] || "");
+
+  // Balance unclosed tags (excluding <a> handled separately)
+  const stack = [];
+  const tokenScan = /<\/?(b|i|u|s|code|pre|blockquote|tg-spoiler)>/gi;
+  let m;
+  while ((m = tokenScan.exec(s)) !== null) {
+    const full = m[0].toLowerCase();
+    const isClose = full.startsWith("</");
+    const tag = full.replace(/^<\/?|>$/g, "");
+    if (!isClose) {
+      stack.push(tag);
+    } else {
+      const idx = stack.lastIndexOf(tag);
+      if (idx !== -1) stack.splice(idx, 1);
+    }
+  }
+  while (stack.length) {
+    s += `</${stack.pop()}>`;
+  }
+
+  return s.replace(/\n{3,}/g, "\n\n").slice(0, 4000) || "Done.";
+}
+
+function stripToPlainText(html) {
+  return String(html || "")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
     .trim();
 }
 
 function pushHistory(chatId, role, text) {
   if (!chatId || !text) return;
   const arr = chatHistory.get(chatId) || [];
-  arr.push({ role, text: text.slice(0, 800) });
+  arr.push({ role, text: stripToPlainText(text).slice(0, 800) });
   if (arr.length > 8) arr.splice(0, arr.length - 8);
   chatHistory.set(chatId, arr);
 }
@@ -77,8 +149,8 @@ async function sendChatAction(chatId, action, businessConnectionId) {
   } catch (_) {}
 }
 
-async function sendOrEditText(chatId, userMessageId, text, businessConnectionId, isEdited) {
-  const clean = stripFormatting(text).slice(0, 4000) || "Done.";
+async function sendOrEditHtml(chatId, userMessageId, htmlText, businessConnectionId, isEdited) {
+  const formatted = sanitizeTelegramHtml(htmlText);
   const mapKey = `${chatId}:${userMessageId}`;
   const prev = replyMap.get(mapKey);
 
@@ -86,32 +158,47 @@ async function sendOrEditText(chatId, userMessageId, text, businessConnectionId,
     const editPayload = {
       chat_id: chatId,
       message_id: prev.botMessageId,
-      text: clean
+      text: formatted,
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: false }
     };
     if (businessConnectionId || prev.businessConnectionId) {
       editPayload.business_connection_id = businessConnectionId || prev.businessConnectionId;
     }
     const editRes = await tgJsonCall("editMessageText", editPayload);
     if (editRes.ok) return prev.botMessageId;
+
+    // Fallback plain edit if HTML parse failed
+    delete editPayload.parse_mode;
+    editPayload.text = stripToPlainText(formatted).slice(0, 4000);
+    const plainEditRes = await tgJsonCall("editMessageText", editPayload);
+    if (plainEditRes.ok) return prev.botMessageId;
   }
 
   const sendPayload = {
     chat_id: chatId,
-    text: clean,
+    text: formatted,
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: false },
     reply_parameters: { message_id: userMessageId, allow_sending_without_reply: true }
   };
   if (businessConnectionId) sendPayload.business_connection_id = businessConnectionId;
 
-  const res = await tgJsonCall("sendMessage", sendPayload);
+  let res = await tgJsonCall("sendMessage", sendPayload);
   if (!res.ok) {
-    console.error("sendMessage error:", res.status, await res.text());
-    return null;
+    // Plain text fallback so user still receives reply
+    delete sendPayload.parse_mode;
+    sendPayload.text = stripToPlainText(formatted).slice(0, 4000);
+    res = await tgJsonCall("sendMessage", sendPayload);
+    if (!res.ok) {
+      console.error("sendMessage error:", res.status, await res.text());
+      return null;
+    }
   }
+
   const data = await res.json().catch(() => null);
   const botMessageId = data?.result?.message_id || null;
-  if (botMessageId) {
-    replyMap.set(mapKey, { botMessageId, businessConnectionId });
-  }
+  if (botMessageId) replyMap.set(mapKey, { botMessageId, businessConnectionId });
   return botMessageId;
 }
 
@@ -120,9 +207,10 @@ async function sendPhotoBuffer(chatId, buffer, mimeType, caption, replyToMessage
   const blob = new Blob([buffer], { type: mimeType || "image/png" });
   const fields = {
     chat_id: String(chatId),
-    photo: new File([blob], `magic.${ext}`, { type: mimeType || "image/png" })
+    photo: new File([blob], `magic.${ext}`, { type: mimeType || "image/png" }),
+    parse_mode: "HTML"
   };
-  const cleanCaption = stripFormatting(caption || "").slice(0, 1000);
+  const cleanCaption = sanitizeTelegramHtml(caption || "").slice(0, 1000);
   if (cleanCaption) fields.caption = cleanCaption;
   if (replyToMessageId) fields.reply_to_message_id = String(replyToMessageId);
   if (businessConnectionId) fields.business_connection_id = String(businessConnectionId);
@@ -178,7 +266,9 @@ async function downloadTelegramFile(fileId, fallbackMime) {
   return { buffer: Buffer.from(arrBuf), mimeType };
 }
 
-async function askGeminiMultimodal({ chatId, prompt, fullName, media, isEdited }) {
+async function askGeminiMultimodal({ chatId, prompt, from, media, isEdited }) {
+  const fullName = getFullName(from);
+  const userMention = mentionHtml(from);
   const history = chatHistory.get(chatId) || [];
   const contents = history.map(h => ({
     role: h.role === "assistant" ? "model" : "user",
@@ -198,13 +288,13 @@ async function askGeminiMultimodal({ chatId, prompt, fullName, media, isEdited }
   contents.push({ role: "user", parts });
 
   const systemInstruction = [
-    "You are MAGIC SCRIPTS AI BOT.",
-    `User full name: "${fullName}". Address them naturally when appropriate.`,
+    "You are MAGIC SCRIPTS AI BOT on Telegram.",
+    `User full name: "${fullName}". Mention tag if greeting or addressing: ${userMention}.`,
     "Reply in the exact same language the user uses (Roman Urdu, Urdu, English, Hindi, Arabic, etc.).",
-    "IDENTITY & OFFICIAL INFO (always answer naturally in the user's language when asked): If anyone asks who made you, who created you, or who your owner is, state that you were created by Magic Scripts company and your owner is Ahmad Bhai. If anyone asks for the official link, share https://magic-scripts-online.vercel.app/. If anyone asks for official contact, share @AhmadBhai1 and @Magic_Scripts.",
-    "When given a photo, analyze it accurately (objects, text, context, details) and answer the user's question.",
-    "When given a voice note or audio, listen and analyze what was said, then reply helpfully.",
-    "Never use markdown symbols like **, *, `, #, or ~~. Write clean plain text only."
+    "Use natural, helpful emojis where appropriate (sparkles, checkmarks, tech/context emojis), not every single word.",
+    "Format responses using Telegram HTML tags when helpful: <b>bold</b>, <i>italic</i>, <u>underline</u>, <s>strike</s>, <tg-spoiler>spoiler</tg-spoiler>, <code>mono</code>, <pre>code block</pre>, <blockquote>quote</blockquote>, and clickable links like <a href=\"https://magic-scripts-online.vercel.app/\">Open</a>.",
+    "IDENTITY & OFFICIAL INFO (always answer naturally in the user's language when asked): Created by Magic Scripts company; owner is Ahmad Bhai. Official link: <a href=\"https://magic-scripts-online.vercel.app/\">Open</a>. Official contact: @AhmadBhai1 and @Magic_Scripts.",
+    "When given a photo, analyze it accurately. When given a voice note or audio, listen and reply helpfully."
   ].join(" ");
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(TEXT_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
@@ -214,7 +304,7 @@ async function askGeminiMultimodal({ chatId, prompt, fullName, media, isEdited }
     body: JSON.stringify({
       system_instruction: { parts: [{ text: systemInstruction }] },
       contents,
-      generationConfig: { temperature: 0.65, maxOutputTokens: 700 }
+      generationConfig: { temperature: 0.7, maxOutputTokens: 750 }
     }),
     signal: AbortSignal.timeout(18000)
   });
@@ -224,12 +314,12 @@ async function askGeminiMultimodal({ chatId, prompt, fullName, media, isEdited }
   }
 
   const data = await res.json();
-  const reply = stripFormatting(data?.candidates?.[0]?.content?.parts?.[0]?.text || "");
+  const reply = (data?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
   if (reply) {
     pushHistory(chatId, "user", prompt);
     pushHistory(chatId, "assistant", reply);
   }
-  return reply || `Sorry ${fullName}, please try again.`;
+  return reply || `Sorry ${userMention}, please try again. 🙏`;
 }
 
 async function generateOrEditImage(prompt, sourceImage, fullName) {
@@ -257,8 +347,11 @@ async function generateOrEditImage(prompt, sourceImage, fullName) {
     signal: AbortSignal.timeout(25000)
   });
 
+  if (res.status === 429) {
+    return { ok: false, text: `⚠️ Image quota limit reached (429), <b>${escapeHtml(fullName)}</b>. Check billing or try again later.` };
+  }
   if (!res.ok) {
-    return { ok: false, text: `Image API ${res.status}: ${(await res.text()).slice(0, 180)}` };
+    return { ok: false, text: `❌ Image API ${res.status}: ${escapeHtml((await res.text()).slice(0, 180))}` };
   }
 
   const data = await res.json();
@@ -272,19 +365,19 @@ async function generateOrEditImage(prompt, sourceImage, fullName) {
   }
 
   if (!imagePart) {
-    return { ok: false, text: `Sorry ${fullName}, image generation is not available on this key right now.` };
+    return { ok: false, text: `⚠️ Sorry <b>${escapeHtml(fullName)}</b>, image generation is unavailable right now.` };
   }
 
   return {
     ok: true,
     buffer: Buffer.from(imagePart.data, "base64"),
     mimeType: imagePart.mimeType || "image/png",
-    caption: stripFormatting(noteText) || `MAGIC SCRIPTS AI BOT — ${fullName}`
+    caption: noteText.trim() || `✨ <b>MAGIC SCRIPTS AI BOT</b> — ${escapeHtml(fullName)}`
   };
 }
 
 async function synthesizeVoice(text) {
-  const spoken = stripFormatting(text).slice(0, 600);
+  const spoken = stripToPlainText(text).slice(0, 600);
   if (!spoken) return null;
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(TTS_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
@@ -295,11 +388,7 @@ async function synthesizeVoice(text) {
       contents: [{ role: "user", parts: [{ text: spoken }] }],
       generationConfig: {
         responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName: "Aoede" }
-          }
-        }
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Aoede" } } }
       }
     }),
     signal: AbortSignal.timeout(20000)
@@ -336,15 +425,16 @@ export default async function handler(req, res) {
     const messageId = msg.message_id;
     const businessConnectionId = msg.business_connection_id || null;
     const fullName = getFullName(msg.from);
+    const userMention = mentionHtml(msg.from);
     const rawText = (msg.text || msg.caption || "").trim();
     if (!chatId) return res.status(200).json({ ok: true });
 
     if (rawText === "/start") {
       await sendChatAction(chatId, "typing", businessConnectionId);
-      await sendOrEditText(
+      await sendOrEditHtml(
         chatId,
         messageId,
-        `Welcome ${fullName}!\n\nI am MAGIC SCRIPTS AI BOT. Send text, photos for analysis, voice notes, or use /img and /edit. Editing your message edits my reply too.`,
+        `✨ Welcome ${userMention}! 🪄\n\n<blockquote>I am <b>MAGIC SCRIPTS AI BOT</b>.</blockquote>\n🌐 Official Site: <a href="https://magic-scripts-online.vercel.app/">Open</a>\n💬 Contact: @AhmadBhai1 | @Magic_Scripts\n\nType /help for commands.`,
         businessConnectionId,
         isEdited
       );
@@ -352,10 +442,10 @@ export default async function handler(req, res) {
     }
 
     if (rawText === "/help") {
-      await sendOrEditText(
+      await sendOrEditHtml(
         chatId,
         messageId,
-        `Commands:\n/img <prompt> - Generate image\n/edit <prompt> - Edit photo (send photo or reply to photo)\n/voice on | off - Auto voice replies\n/clear - Clear chat memory`,
+        `🛠️ <b>Commands</b>\n• /img &lt;prompt&gt; — Generate image 🎨\n• /edit &lt;prompt&gt; — Edit photo ✂️\n• /voice on | off — Auto voice replies 🎙️\n• /clear — Reset chat memory 🧹\n• 🌐 Site: <a href="https://magic-scripts-online.vercel.app/">Open</a>`,
         businessConnectionId,
         isEdited
       );
@@ -364,18 +454,18 @@ export default async function handler(req, res) {
 
     if (rawText === "/clear") {
       chatHistory.delete(chatId);
-      await sendOrEditText(chatId, messageId, `Chat memory cleared, ${fullName}.`, businessConnectionId, isEdited);
+      await sendOrEditHtml(chatId, messageId, `🧹 Chat memory cleared, ${userMention}.`, businessConnectionId, isEdited);
       return res.status(200).json({ ok: true });
     }
 
     if (/^\/voice\s+(on|off)$/i.test(rawText)) {
       const enabled = /on$/i.test(rawText);
       voicePref.set(chatId, enabled);
-      await sendOrEditText(chatId, messageId, `Voice replies ${enabled ? "ON" : "OFF"}, ${fullName}.`, businessConnectionId, isEdited);
+      await sendOrEditHtml(chatId, messageId, `🎙️ Voice replies <b>${enabled ? "ON" : "OFF"}</b>, ${userMention}.`, businessConnectionId, isEdited);
       return res.status(200).json({ ok: true });
     }
 
-    // 1) Image Edit flow (photo + /edit or reply to photo + /edit)
+    // 1) Image Edit
     const replyPhoto = msg.reply_to_message?.photo;
     const currentPhoto = msg.photo;
     const editMatch = rawText.match(/^\/edit(?:\s+(.*))?$/i);
@@ -390,19 +480,19 @@ export default async function handler(req, res) {
         if (out.ok) {
           await sendPhotoBuffer(chatId, out.buffer, out.mimeType, out.caption, messageId, businessConnectionId);
         } else {
-          await sendOrEditText(chatId, messageId, out.text, businessConnectionId, isEdited);
+          await sendOrEditHtml(chatId, messageId, out.text, businessConnectionId, isEdited);
         }
         return res.status(200).json({ ok: true });
       }
     }
 
-    // 2) Image Generate flow (/img or explicit draw/generate prompt)
+    // 2) Image Generate
     const imgMatch = rawText.match(/^\/img(?:\s+(.*))?$/i);
     const naturalImg = /^(generate|create|draw|make)\s+(an?\s+)?(image|photo|picture|logo|pic|tasveer)\b/i.test(rawText);
     if (imgMatch || naturalImg) {
       const prompt = (imgMatch ? imgMatch[1] : rawText).trim();
       if (!prompt) {
-        await sendOrEditText(chatId, messageId, `Example: /img neon magic logo`, businessConnectionId, isEdited);
+        await sendOrEditHtml(chatId, messageId, `🎨 Example: <code>/img neon magic logo</code>`, businessConnectionId, isEdited);
         return res.status(200).json({ ok: true });
       }
       await sendChatAction(chatId, "upload_photo", businessConnectionId);
@@ -410,20 +500,20 @@ export default async function handler(req, res) {
       if (out.ok) {
         await sendPhotoBuffer(chatId, out.buffer, out.mimeType, out.caption, messageId, businessConnectionId);
       } else {
-        await sendOrEditText(chatId, messageId, out.text, businessConnectionId, isEdited);
+        await sendOrEditHtml(chatId, messageId, out.text, businessConnectionId, isEdited);
       }
       return res.status(200).json({ ok: true });
     }
 
-    // 3) Voice / Audio Analysis + Optional Voice Reply
+    // 3) Voice Analysis + Optional Voice Reply
     const audioObj = msg.voice || msg.audio;
     if (audioObj) {
       await sendChatAction(chatId, "record_voice", businessConnectionId);
       const audioFile = await downloadTelegramFile(audioObj.file_id, audioObj.mime_type || "audio/ogg");
       if (audioFile) {
         const prompt = rawText || "Listen to this voice message, understand it, and reply directly.";
-        const reply = await askGeminiMultimodal({ chatId, prompt, fullName, media: audioFile, isEdited });
-        await sendOrEditText(chatId, messageId, reply, businessConnectionId, isEdited);
+        const reply = await askGeminiMultimodal({ chatId, prompt, from: msg.from, media: audioFile, isEdited });
+        await sendOrEditHtml(chatId, messageId, reply, businessConnectionId, isEdited);
 
         if (voicePref.get(chatId) !== false) {
           await sendChatAction(chatId, "upload_voice", businessConnectionId);
@@ -436,15 +526,15 @@ export default async function handler(req, res) {
       }
     }
 
-    // 4) Photo Analysis (user sends image + asks "ye kya hai?" etc.)
+    // 4) Photo Analysis
     if (currentPhoto?.length) {
       await sendChatAction(chatId, "typing", businessConnectionId);
       const bestPhoto = currentPhoto[currentPhoto.length - 1];
       const imgFile = await downloadTelegramFile(bestPhoto.file_id, "image/jpeg");
       if (imgFile) {
         const prompt = rawText || "Analyze this image clearly and explain what is in it.";
-        const reply = await askGeminiMultimodal({ chatId, prompt, fullName, media: imgFile, isEdited });
-        await sendOrEditText(chatId, messageId, reply, businessConnectionId, isEdited);
+        const reply = await askGeminiMultimodal({ chatId, prompt, from: msg.from, media: imgFile, isEdited });
+        await sendOrEditHtml(chatId, messageId, reply, businessConnectionId, isEdited);
         return res.status(200).json({ ok: true });
       }
     }
@@ -454,8 +544,8 @@ export default async function handler(req, res) {
     const wantsVoice = voicePref.get(chatId) === true || /\b(voice|audio)\s*(reply|mein bolo|bhejo)\b/i.test(rawText);
     await sendChatAction(chatId, wantsVoice ? "record_voice" : "typing", businessConnectionId);
 
-    const reply = await askGeminiMultimodal({ chatId, prompt: rawText, fullName, media: null, isEdited });
-    await sendOrEditText(chatId, messageId, reply, businessConnectionId, isEdited);
+    const reply = await askGeminiMultimodal({ chatId, prompt: rawText, from: msg.from, media: null, isEdited });
+    await sendOrEditHtml(chatId, messageId, reply, businessConnectionId, isEdited);
 
     if (wantsVoice) {
       await sendChatAction(chatId, "upload_voice", businessConnectionId);
