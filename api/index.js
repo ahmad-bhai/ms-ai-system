@@ -1,18 +1,29 @@
-// api/index.js - MAGIC SCRIPTS AI BOT (Vercel Serverless - Interactions API)
+// api/index.js - MAGIC SCRIPTS AI BOT (Fast, Timeout-Safe, Interactions + Fallback)
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 
-// Build user's full name safely
+const seenUpdates = new Map();
+
+function isDuplicateUpdate(updateId) {
+  if (!updateId) return false;
+  const now = Date.now();
+  for (const [k, ts] of seenUpdates.entries()) {
+    if (now - ts > 5 * 60 * 1000) seenUpdates.delete(k);
+  }
+  if (seenUpdates.has(updateId)) return true;
+  seenUpdates.set(updateId, now);
+  return false;
+}
+
 function getFullName(from) {
   if (!from) return "Friend";
   const parts = [from.first_name, from.last_name].filter(Boolean);
   return parts.length ? parts.join(" ") : (from.username || "Friend");
 }
 
-// Pick Telegram chat action based on message content / type
 function detectChatAction(msg) {
   if (msg.photo) return "upload_photo";
   if (msg.video) return "upload_video";
@@ -26,36 +37,28 @@ function detectChatAction(msg) {
   if (/(voice|audio|sound|song|music|mp3)/i.test(text)) return "upload_voice";
   if (/(video note|circle video|round video)/i.test(text)) return "upload_video_note";
   if (/(file|pdf|doc|document|zip|script)/i.test(text)) return "upload_document";
-
   return "typing";
 }
 
-// Send Telegram chat action
-async function sendChatAction(chatId, action, businessConnectionId) {
-  if (!chatId || !action) return;
-  const url = `https://api.telegram.org/bot${BOT_TOKEN}/sendChatAction`;
-  const payload = {
-    chat_id: chatId,
-    action: action
-  };
-  if (businessConnectionId) {
-    payload.business_connection_id = businessConnectionId;
-  }
-
-  try {
-    await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-  } catch (err) {
-    console.error("sendChatAction error:", err);
-  }
+async function tgCall(method, payload) {
+  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000)
+  });
+  return res;
 }
 
-// Send Telegram message as a quote reply
+async function sendChatAction(chatId, action, businessConnectionId) {
+  try {
+    const payload = { chat_id: chatId, action };
+    if (businessConnectionId) payload.business_connection_id = businessConnectionId;
+    await tgCall("sendChatAction", payload);
+  } catch (_) {}
+}
+
 async function sendTelegramMessage(chatId, text, replyToMessageId, businessConnectionId) {
-  const url = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
   const payload = {
     chat_id: chatId,
     text: String(text || "").slice(0, 4000)
@@ -66,51 +69,78 @@ async function sendTelegramMessage(chatId, text, replyToMessageId, businessConne
       allow_sending_without_reply: true
     };
   }
-  if (businessConnectionId) {
-    payload.business_connection_id = businessConnectionId;
-  }
+  if (businessConnectionId) payload.business_connection_id = businessConnectionId;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
+  const res = await tgCall("sendMessage", payload);
   if (!res.ok) {
-    const errText = await res.text();
-    console.error("sendMessage error:", res.status, errText);
+    console.error("sendMessage error:", res.status, await res.text());
   }
   return res.ok;
 }
 
-// Extract text safely from Interactions API response
 function extractInteractionText(data) {
   if (!data || typeof data !== "object") return "";
-  if (typeof data.output_text === "string" && data.output_text.trim()) {
-    return data.output_text.trim();
-  }
-
-  const list = Array.isArray(data.outputs)
-    ? data.outputs
-    : Array.isArray(data.output)
-      ? data.output
-      : [];
-
+  if (typeof data.output_text === "string" && data.output_text.trim()) return data.output_text.trim();
+  const list = Array.isArray(data.outputs) ? data.outputs : Array.isArray(data.output) ? data.output : [];
   for (let i = list.length - 1; i >= 0; i--) {
     const item = list[i];
     if (!item) continue;
     if (typeof item.text === "string" && item.text.trim()) return item.text.trim();
     if (Array.isArray(item.content)) {
-      const joined = item.content
-        .map(c => (typeof c === "string" ? c : c?.text || ""))
-        .join("")
-        .trim();
+      const joined = item.content.map(c => (typeof c === "string" ? c : c?.text || "")).join("").trim();
       if (joined) return joined;
     }
   }
   return "";
 }
 
-// Ask Gemini via Interactions API (/v1beta/interactions)
+async function tryInteractions(model, systemInstruction, userMessage) {
+  const res = await fetch(INTERACTIONS_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": GEMINI_API_KEY
+    },
+    body: JSON.stringify({
+      model,
+      system_instruction: systemInstruction,
+      input: userMessage
+    }),
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!res.ok) {
+    const txt = await res.text();
+    const err = new Error(`Interactions ${res.status}: ${txt.slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
+  }
+  return extractInteractionText(await res.json());
+}
+
+async function tryGenerateContent(model, systemInstruction, userMessage) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: "user", parts: [{ text: userMessage }] }],
+      generationConfig: { temperature: 0.7, maxOutputTokens: 800 }
+    }),
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!res.ok) {
+    const txt = await res.text();
+    const err = new Error(`GenerateContent ${res.status}: ${txt.slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+}
+
 async function askGemini(userMessage, fullName) {
   const systemInstruction = `
 You are MAGIC SCRIPTS AI BOT, a helpful, intelligent, and friendly AI assistant.
@@ -120,75 +150,49 @@ Answer any question or conversation topic freely, clearly, and naturally like a 
 Keep replies well-structured, concise, and easy to read on Telegram.
 `.trim();
 
-  const payload = {
-    model: GEMINI_MODEL,
-    system_instruction: systemInstruction,
-    input: userMessage
-  };
-
-  const res = await fetch(INTERACTIONS_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": GEMINI_API_KEY
-    },
-    body: JSON.stringify(payload)
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    console.error("Interactions API error:", res.status, errText);
-    throw new Error(`Interactions error ${res.status}`);
+  // 1) Try Interactions API with configured model
+  try {
+    const text = await tryInteractions(GEMINI_MODEL, systemInstruction, userMessage);
+    if (text) return text;
+  } catch (err) {
+    console.error("Interactions failed:", err.message);
   }
 
-  const data = await res.json();
-  const reply = extractInteractionText(data);
-  return reply || `Sorry ${fullName}, I could not generate a reply right now. Please try again.`;
+  // 2) Single fast fallback to generateContent (no 4-model retry storm)
+  const fallbackModel = GEMINI_MODEL.startsWith("gemini-") ? GEMINI_MODEL : "gemini-2.5-flash";
+  const text = await tryGenerateContent(fallbackModel, systemInstruction, userMessage);
+  return text || `Sorry ${fullName}, I could not generate a reply right now.`;
 }
 
 export default async function handler(req, res) {
-  // Health check
   if (req.method === "GET") {
-    return res.status(200).json({
-      ok: true,
-      service: "MAGIC SCRIPTS AI BOT",
-      endpoint: INTERACTIONS_URL,
-      model: GEMINI_MODEL
-    });
+    return res.status(200).json({ ok: true, service: "MAGIC SCRIPTS AI BOT", model: GEMINI_MODEL });
   }
-
   if (req.method !== "POST") {
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   }
-
   if (!BOT_TOKEN || !GEMINI_API_KEY) {
-    console.error("Missing TELEGRAM_BOT_TOKEN or GEMINI_API_KEY");
     return res.status(200).json({ ok: false, error: "Server env missing" });
   }
 
   try {
     const update = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-    const msg = update?.message || update?.business_message;
-
-    if (!msg || msg.from?.is_bot) {
-      return res.status(200).json({ ok: true });
+    if (isDuplicateUpdate(update?.update_id)) {
+      return res.status(200).json({ ok: true, dedup: true });
     }
+
+    const msg = update?.message || update?.business_message;
+    if (!msg || msg.from?.is_bot) return res.status(200).json({ ok: true });
 
     const chatId = msg.chat?.id;
     const messageId = msg.message_id;
     const businessConnectionId = msg.business_connection_id || null;
     const fullName = getFullName(msg.from);
     const rawText = (msg.text || msg.caption || "").trim();
+    if (!chatId) return res.status(200).json({ ok: true });
 
-    if (!chatId) {
-      return res.status(200).json({ ok: true });
-    }
+    await sendChatAction(chatId, detectChatAction(msg), businessConnectionId);
 
-    // Detect & trigger appropriate chat action immediately
-    const action = detectChatAction(msg);
-    await sendChatAction(chatId, action, businessConnectionId);
-
-    // Welcome message on /start
     if (rawText === "/start") {
       await sendTelegramMessage(
         chatId,
@@ -199,7 +203,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // Build prompt even if user sends media without caption
     let promptText = rawText;
     if (!promptText) {
       if (msg.photo) promptText = "The user sent a photo without a caption.";
@@ -213,7 +216,6 @@ export default async function handler(req, res) {
 
     const reply = await askGemini(promptText, fullName);
     await sendTelegramMessage(chatId, reply, messageId, businessConnectionId);
-
     return res.status(200).json({ ok: true });
   } catch (err) {
     console.error("Webhook error:", err);
