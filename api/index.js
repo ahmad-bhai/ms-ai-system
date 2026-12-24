@@ -116,19 +116,20 @@ function buildFeedbackKeyboard(chatId, botMessageId, currentVote, plainText = ""
   const key = `${chatId}:${botMessageId}`;
   const vote = currentVote || feedbackStore.get(key) || null;
   const copyBtn = plainText
-    ? { text: "📋 Copy", copy_text: { text: String(plainText).slice(0, 4096) } }
-    : { text: "📋", callback_data: `cp:${botMessageId}` };
+    ? { text: "\u200B", copy_text: { text: String(plainText).slice(0, 4096) } }
+    : { text: "\u200B", callback_data: `cp:${botMessageId}` };
 
   return {
     inline_keyboard: [
       [
         { text: vote === "up" ? "👍 ✓" : "👍", callback_data: `fb:up:${botMessageId}` },
-        { text: vote === "down" ? "👎 ✓" : "👎", callback_data: `fb:down:${botMessageId}` },
-        copyBtn
-      ]
+        { text: vote === "down" ? "👎 ✓" : "👎", callback_data: `fb:down:${botMessageId}` }
+      ],
+      [copyBtn]
     ]
   };
 }
+
 
 function buildHomeKeyboard() {
   return {
