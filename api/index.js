@@ -1,4 +1,4 @@
-// api/index.js - MAGIC SCRIPTS AI BOT (Clean Monochrome Inline Icons: ♡, ✕, ⧉)
+// api/index.js - MAGIC SCRIPTS AI BOT (Full Intelligence, Copy Fix, Inline Feedback, HTML, Edit-in-Place, Vision, Img, Voice, File/PDF)
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -6,11 +6,6 @@ const TEXT_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
 const IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || "gemini-2.5-flash-image").trim();
 const TTS_MODEL = (process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts").trim();
 const OFFICIAL_URL = "https://magic-scripts-online.vercel.app/";
-
-// Optional Telegram Bot API custom icon IDs (leave empty for clean monochrome glyphs)
-const ICON_LIKE_ID = (process.env.TG_ICON_LIKE_ID || "").trim();
-const ICON_DISLIKE_ID = (process.env.TG_ICON_DISLIKE_ID || "").trim();
-const ICON_COPY_ID = (process.env.TG_ICON_COPY_ID || "").trim();
 
 const seenUpdates = new Map();
 const chatHistory = new Map();
@@ -117,40 +112,21 @@ function stripToPlainText(html) {
     .trim();
 }
 
-function attachOptionalIcon(btn, iconId) {
-  if (iconId) btn.icon_custom_emoji_id = iconId;
-  return btn;
-}
-
 function buildFeedbackKeyboard(chatId, botMessageId, currentVote, plainText = "") {
   const key = `${chatId}:${botMessageId}`;
   const vote = currentVote || feedbackStore.get(key) || null;
-
-  const likeBtn = attachOptionalIcon(
-    {
-      text: vote === "up" ? "♥" : "♡",
-      callback_data: `fb:up:${botMessageId}`
-    },
-    ICON_LIKE_ID
-  );
-
-  const dislikeBtn = attachOptionalIcon(
-    {
-      text: vote === "down" ? "✕ ✓" : "✕",
-      callback_data: `fb:down:${botMessageId}`
-    },
-    ICON_DISLIKE_ID
-  );
-
-  const copyBtn = attachOptionalIcon(
-    plainText
-      ? { text: "⧉", copy_text: { text: String(plainText).slice(0, 4096) } }
-      : { text: "⧉", callback_data: `cp:${botMessageId}` },
-    ICON_COPY_ID
-  );
+  const copyBtn = plainText
+    ? { text: "📋 Copy", copy_text: { text: String(plainText).slice(0, 4096) } }
+    : { text: "📋", callback_data: `cp:${botMessageId}` };
 
   return {
-    inline_keyboard: [[likeBtn, dislikeBtn, copyBtn]]
+    inline_keyboard: [
+      [
+        { text: vote === "up" ? "👍 ✓" : "👍", callback_data: `fb:up:${botMessageId}` },
+        { text: vote === "down" ? "👎 ✓" : "👎", callback_data: `fb:down:${botMessageId}` },
+        copyBtn
+      ]
+    ]
   };
 }
 
@@ -158,13 +134,13 @@ function buildHomeKeyboard() {
   return {
     inline_keyboard: [
       [
-        { text: "Open", url: OFFICIAL_URL },
-        { text: "⧉ /img", callback_data: "tip:img" },
-        { text: "⧉ /file", callback_data: "tip:file" }
+        { text: "🌐 Open", url: OFFICIAL_URL },
+        { text: "🎨 /img", callback_data: "tip:img" },
+        { text: "📄 /file", callback_data: "tip:file" }
       ],
       [
-        { text: "Think: High", callback_data: "think:high" },
-        { text: "Voice Toggle", callback_data: "voice:toggle" }
+        { text: "🧠 Think: High", callback_data: "think:high" },
+        { text: "🎙️ Voice Toggle", callback_data: "voice:toggle" }
       ]
     ]
   };
@@ -219,14 +195,15 @@ async function sendChatAction(chatId, action, businessConnectionId) {
 
 async function applyFeedbackMarkup(chatId, botMessageId, plainText, vote, businessConnectionId) {
   const markup = buildFeedbackKeyboard(chatId, botMessageId, vote, plainText);
-  const res = await tgJsonCall("editMessageReplyMarkup", {
+  let res = await tgJsonCall("editMessageReplyMarkup", {
     chat_id: chatId,
     message_id: botMessageId,
     reply_markup: markup,
     ...(businessConnectionId ? { business_connection_id: businessConnectionId } : {})
   });
 
-  if (!res.ok) {
+  // Fallback to callback copy button if client rejects copy_text
+  if (!res.ok && plainText) {
     const fallbackMarkup = buildFeedbackKeyboard(chatId, botMessageId, vote, "");
     await tgJsonCall("editMessageReplyMarkup", {
       chat_id: chatId,
@@ -269,7 +246,7 @@ async function sendOrEditHtml(chatId, userMessageId, htmlText, businessConnectio
     editPayload.text = plainText.slice(0, 4000);
     const plainEditRes = await tgJsonCall("editMessageText", editPayload);
     if (plainEditRes.ok) {
-      botResponses.set(`${chatId}:${prev.botMessageId}`, plainEditRes.text || editPayload.text);
+      botResponses.set(`${chatId}:${prev.botMessageId}`, editPayload.text);
       return prev.botMessageId;
     }
   }
@@ -315,7 +292,7 @@ async function sendDocumentBuffer(chatId, buffer, filename, mimeType, caption, r
     document: new File([blob], filename, { type: mimeType || "application/octet-stream" }),
     parse_mode: "HTML",
     reply_markup: JSON.stringify({
-      inline_keyboard: [[{ text: "Open", url: OFFICIAL_URL }]]
+      inline_keyboard: [[{ text: "🌐 Open", url: OFFICIAL_URL }]]
     })
   };
   const cleanCaption = sanitizeTelegramHtml(caption || "").slice(0, 1000);
@@ -540,7 +517,7 @@ async function askGeminiMultimodal({ chatId, prompt, from, media, isEdited }) {
     pushHistory(chatId, "user", prompt);
     pushHistory(chatId, "assistant", reply);
   }
-  return reply || `Sorry ${userMention}, please try again.`;
+  return reply || `Sorry ${userMention}, please try again. 🙏`;
 }
 
 async function generateOrEditImage(prompt, sourceImage, fullName) {
@@ -564,10 +541,10 @@ async function generateOrEditImage(prompt, sourceImage, fullName) {
   });
 
   if (res.status === 429) {
-    return { ok: false, text: `Image quota limit reached (429), <b>${escapeHtml(fullName)}</b>. Check billing or try again later.` };
+    return { ok: false, text: `⚠️ Image quota limit reached (429), <b>${escapeHtml(fullName)}</b>. Check billing or try again later.` };
   }
   if (!res.ok) {
-    return { ok: false, text: `Image API ${res.status}: ${escapeHtml((await res.text()).slice(0, 180))}` };
+    return { ok: false, text: `❌ Image API ${res.status}: ${escapeHtml((await res.text()).slice(0, 180))}` };
   }
 
   const data = await res.json();
@@ -578,13 +555,13 @@ async function generateOrEditImage(prompt, sourceImage, fullName) {
     if (p.inlineData?.data && !imagePart) imagePart = p.inlineData;
     if (p.text) noteText += p.text + " ";
   }
-  if (!imagePart) return { ok: false, text: `Image generation unavailable right now.` };
+  if (!imagePart) return { ok: false, text: `⚠️ Image generation unavailable right now.` };
 
   return {
     ok: true,
     buffer: Buffer.from(imagePart.data, "base64"),
     mimeType: imagePart.mimeType || "image/png",
-    caption: noteText.trim() || `<b>MAGIC SCRIPTS AI BOT</b> — ${escapeHtml(fullName)}`
+    caption: noteText.trim() || `✨ <b>MAGIC SCRIPTS AI BOT</b> — ${escapeHtml(fullName)}`
   };
 }
 
@@ -639,7 +616,7 @@ export default async function handler(req, res) {
           const storedText = botResponses.get(`${chatId}:${idNum}`) || stripToPlainText(cb.message?.text || "");
           await applyFeedbackMarkup(chatId, idNum, storedText, vote, bizId);
         }
-        await answerCallback(cb.id, vote === "up" ? "Saved" : "Noted");
+        await answerCallback(cb.id, vote === "up" ? "Thanks for the feedback" : "Noted, will improve");
         return res.status(200).json({ ok: true });
       }
 
@@ -650,41 +627,41 @@ export default async function handler(req, res) {
         if (chatId && rawSource) {
           await tgJsonCall("sendMessage", {
             chat_id: chatId,
-            text: `<code>${escapeHtml(rawSource.slice(0, 3950))}</code>`,
+            text: `📋 <b>Tap to copy:</b>\n<code>${escapeHtml(rawSource.slice(0, 3900))}</code>`,
             parse_mode: "HTML",
             reply_parameters: { message_id: idNum, allow_sending_without_reply: true },
             ...(bizId ? { business_connection_id: bizId } : {})
           });
-          await answerCallback(cb.id, "Ready");
+          await answerCallback(cb.id, "Copy box sent below");
         } else {
-          await answerCallback(cb.id, "Unavailable", true);
+          await answerCallback(cb.id, "Long-press message to copy", true);
         }
         return res.status(200).json({ ok: true });
       }
 
       if (data === "tip:img" && chatId) {
-        await answerCallback(cb.id, "/img");
-        await tgJsonCall("sendMessage", { chat_id: chatId, text: "<code>/img neon magic logo</code>", parse_mode: "HTML" });
+        await answerCallback(cb.id, "Send /img <prompt>");
+        await tgJsonCall("sendMessage", { chat_id: chatId, text: "🎨 Example: <code>/img neon magic logo</code>", parse_mode: "HTML" });
         return res.status(200).json({ ok: true });
       }
 
       if (data === "tip:file" && chatId) {
-        await answerCallback(cb.id, "/file");
-        await tgJsonCall("sendMessage", { chat_id: chatId, text: "<code>/file pdf project summary</code>", parse_mode: "HTML" });
+        await answerCallback(cb.id, "Send /file <ext> <prompt>");
+        await tgJsonCall("sendMessage", { chat_id: chatId, text: "📄 Example: <code>/file pdf project summary</code>", parse_mode: "HTML" });
         return res.status(200).json({ ok: true });
       }
 
       if (data.startsWith("think:") && chatId) {
         const mode = data.split(":")[1];
         thinkPref.set(chatId, mode);
-        await answerCallback(cb.id, mode.toUpperCase());
+        await answerCallback(cb.id, `Thinking: ${mode.toUpperCase()}`);
         return res.status(200).json({ ok: true });
       }
 
       if (data === "voice:toggle" && chatId) {
         const next = voicePref.get(chatId) === false;
         voicePref.set(chatId, next);
-        await answerCallback(cb.id, next ? "ON" : "OFF");
+        await answerCallback(cb.id, `Voice replies: ${next ? "ON" : "OFF"}`);
         return res.status(200).json({ ok: true });
       }
 
@@ -712,7 +689,7 @@ export default async function handler(req, res) {
       await sendOrEditHtml(
         chatId,
         messageId,
-        `Welcome ${userMention}\n\n<blockquote><b>MAGIC SCRIPTS AI BOT</b></blockquote>\nSite: <a href="${OFFICIAL_URL}">Open</a>\nContact: @AhmadBhai1 | @Magic_Scripts`,
+        `✨ Welcome ${userMention}! 🪄\n\n<blockquote>I am <b>MAGIC SCRIPTS AI BOT</b>.</blockquote>\n🌐 Site: <a href="${OFFICIAL_URL}">Open</a>\n💬 Contact: @AhmadBhai1 | @Magic_Scripts\nType /help for commands.`,
         businessConnectionId,
         isEdited,
         { withFeedback: false, replyMarkup: buildHomeKeyboard() }
@@ -724,7 +701,7 @@ export default async function handler(req, res) {
       await sendOrEditHtml(
         chatId,
         messageId,
-        `<b>Commands</b>\n• /file &lt;ext&gt; &lt;prompt&gt;\n• /img &lt;prompt&gt;\n• /edit &lt;prompt&gt;\n• /think low|med|high\n• /voice on|off\n• /clear`,
+        `🛠️ <b>Commands</b>\n• /file &lt;ext&gt; &lt;prompt&gt; — Create .txt, .pdf, .py, .js, .html, .json 📄\n• /img &lt;prompt&gt; — Generate image 🎨\n• /edit &lt;prompt&gt; — Edit photo ✂️\n• /think low|med|high — Reasoning depth 🧠\n• /voice on|off — Auto voice replies 🎙️\n• /clear — Reset memory 🧹`,
         businessConnectionId,
         isEdited,
         { withFeedback: false, replyMarkup: buildHomeKeyboard() }
@@ -735,20 +712,20 @@ export default async function handler(req, res) {
     if (/^\/think\s+(low|med|high)$/i.test(rawText)) {
       const mode = rawText.split(/\s+/)[1].toLowerCase();
       thinkPref.set(chatId, mode);
-      await sendOrEditHtml(chatId, messageId, `Thinking: <b>${mode.toUpperCase()}</b>`, businessConnectionId, isEdited);
+      await sendOrEditHtml(chatId, messageId, `🧠 Thinking mode set to <b>${mode.toUpperCase()}</b>, ${userMention}.`, businessConnectionId, isEdited);
       return res.status(200).json({ ok: true });
     }
 
     if (rawText === "/clear") {
       chatHistory.delete(chatId);
-      await sendOrEditHtml(chatId, messageId, `Cleared, ${userMention}.`, businessConnectionId, isEdited);
+      await sendOrEditHtml(chatId, messageId, `🧹 Chat memory cleared, ${userMention}.`, businessConnectionId, isEdited);
       return res.status(200).json({ ok: true });
     }
 
     if (/^\/voice\s+(on|off)$/i.test(rawText)) {
       const enabled = /on$/i.test(rawText);
       voicePref.set(chatId, enabled);
-      await sendOrEditHtml(chatId, messageId, `Voice: <b>${enabled ? "ON" : "OFF"}</b>`, businessConnectionId, isEdited);
+      await sendOrEditHtml(chatId, messageId, `🎙️ Voice replies <b>${enabled ? "ON" : "OFF"}</b>, ${userMention}.`, businessConnectionId, isEdited);
       return res.status(200).json({ ok: true });
     }
 
@@ -759,9 +736,9 @@ export default async function handler(req, res) {
       const baseName = `magic_scripts_${Date.now()}`;
       if (fileReq.ext === "pdf") {
         const pdfBuf = buildSimplePdfBuffer("MAGIC SCRIPTS AI BOT", content);
-        await sendDocumentBuffer(chatId, pdfBuf, `${baseName}.pdf`, "application/pdf", `<code>${baseName}.pdf</code>`, messageId, businessConnectionId);
+        await sendDocumentBuffer(chatId, pdfBuf, `${baseName}.pdf`, "application/pdf", `📄 Ready ${userMention}: <code>${baseName}.pdf</code>`, messageId, businessConnectionId);
       } else {
-        await sendDocumentBuffer(chatId, Buffer.from(content, "utf8"), `${baseName}.${fileReq.ext}`, "text/plain", `<code>${baseName}.${fileReq.ext}</code>`, messageId, businessConnectionId);
+        await sendDocumentBuffer(chatId, Buffer.from(content, "utf8"), `${baseName}.${fileReq.ext}`, "text/plain", `📁 Ready ${userMention}: <code>${baseName}.${fileReq.ext}</code>`, messageId, businessConnectionId);
       }
       return res.status(200).json({ ok: true });
     }
@@ -786,7 +763,7 @@ export default async function handler(req, res) {
     if (imgMatch || naturalImg) {
       const prompt = (imgMatch ? imgMatch[1] : rawText).trim();
       if (!prompt) {
-        await sendOrEditHtml(chatId, messageId, `<code>/img neon magic logo</code>`, businessConnectionId, isEdited);
+        await sendOrEditHtml(chatId, messageId, `🎨 Example: <code>/img neon magic logo</code>`, businessConnectionId, isEdited);
         return res.status(200).json({ ok: true });
       }
       await sendChatAction(chatId, "upload_photo", businessConnectionId);
