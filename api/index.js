@@ -116,8 +116,8 @@ function buildFeedbackKeyboard(chatId, botMessageId, currentVote, plainText = ""
   const key = `${chatId}:${botMessageId}`;
   const vote = currentVote || feedbackStore.get(key) || null;
   const copyBtn = plainText
-    ? { text: "\u200B Copy", copy_text: { text: String(plainText).slice(0, 4096) } }
-    : { text: "\u200B Copy", callback_data: `cp:${botMessageId}` };
+    ? { text: "📋", copy_text: { text: String(plainText).slice(0, 4096) } }
+    : { text: "📋", callback_data: `cp:${botMessageId}` };
 
   return {
     inline_keyboard: [
