@@ -1,4 +1,4 @@
-// api/index.js - MAGIC SCRIPTS AI BOT (Full Intelligence, Inline Feedback & Action Buttons, HTML, Edit-in-Place, Vision, Img, Voice, File/PDF)
+// api/index.js - MAGIC SCRIPTS AI BOT (Full Intelligence, Copy Fix, Inline Feedback, HTML, Edit-in-Place, Vision, Img, Voice, File/PDF)
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
@@ -9,10 +9,10 @@ const OFFICIAL_URL = "https://magic-scripts-online.vercel.app/";
 
 const seenUpdates = new Map();
 const chatHistory = new Map();
-const replyMap = new Map();     // `${chatId}:${userMessageId}` -> { botMessageId, businessConnectionId }
-const botResponses = new Map(); // `${chatId}:${botMessageId}` -> plainText (for copy/regen)
-const voicePref = new Map();    // chatId -> boolean
-const thinkPref = new Map();    // chatId -> "low" | "med" | "high"
+const replyMap = new Map();      // `${chatId}:${userMessageId}` -> { botMessageId, businessConnectionId }
+const botResponses = new Map();  // `${chatId}:${botMessageId}` -> plainText
+const voicePref = new Map();     // chatId -> boolean
+const thinkPref = new Map();     // chatId -> "low" | "med" | "high"
 const feedbackStore = new Map(); // `${chatId}:${botMessageId}` -> "up" | "down"
 
 const ALLOWED_EXTS = new Set([
@@ -112,15 +112,19 @@ function stripToPlainText(html) {
     .trim();
 }
 
-function buildFeedbackKeyboard(chatId, botMessageId, currentVote) {
+function buildFeedbackKeyboard(chatId, botMessageId, currentVote, plainText = "") {
   const key = `${chatId}:${botMessageId}`;
   const vote = currentVote || feedbackStore.get(key) || null;
+  const copyBtn = plainText
+    ? { text: "📋 Copy", copy_text: { text: String(plainText).slice(0, 4096) } }
+    : { text: "📋", callback_data: `cp:${botMessageId}` };
+
   return {
     inline_keyboard: [
       [
         { text: vote === "up" ? "👍 ✓" : "👍", callback_data: `fb:up:${botMessageId}` },
         { text: vote === "down" ? "👎 ✓" : "👎", callback_data: `fb:down:${botMessageId}` },
-        { text: "📋", callback_data: `cp:${botMessageId}` }
+        copyBtn
       ]
     ]
   };
@@ -189,8 +193,30 @@ async function sendChatAction(chatId, action, businessConnectionId) {
   } catch (_) {}
 }
 
+async function applyFeedbackMarkup(chatId, botMessageId, plainText, vote, businessConnectionId) {
+  const markup = buildFeedbackKeyboard(chatId, botMessageId, vote, plainText);
+  let res = await tgJsonCall("editMessageReplyMarkup", {
+    chat_id: chatId,
+    message_id: botMessageId,
+    reply_markup: markup,
+    ...(businessConnectionId ? { business_connection_id: businessConnectionId } : {})
+  });
+
+  // Fallback to callback copy button if client rejects copy_text
+  if (!res.ok && plainText) {
+    const fallbackMarkup = buildFeedbackKeyboard(chatId, botMessageId, vote, "");
+    await tgJsonCall("editMessageReplyMarkup", {
+      chat_id: chatId,
+      message_id: botMessageId,
+      reply_markup: fallbackMarkup,
+      ...(businessConnectionId ? { business_connection_id: businessConnectionId } : {})
+    }).catch(() => {});
+  }
+}
+
 async function sendOrEditHtml(chatId, userMessageId, htmlText, businessConnectionId, isEdited, opts = {}) {
   const formatted = sanitizeTelegramHtml(htmlText);
+  const plainText = stripToPlainText(formatted);
   const mapKey = `${chatId}:${userMessageId}`;
   const prev = replyMap.get(mapKey);
   const withFeedback = opts.withFeedback !== false;
@@ -203,18 +229,21 @@ async function sendOrEditHtml(chatId, userMessageId, htmlText, businessConnectio
       parse_mode: "HTML",
       link_preview_options: { is_disabled: false }
     };
-    if (withFeedback) editPayload.reply_markup = buildFeedbackKeyboard(chatId, prev.botMessageId);
+    if (withFeedback) editPayload.reply_markup = buildFeedbackKeyboard(chatId, prev.botMessageId, null, plainText);
     if (businessConnectionId || prev.businessConnectionId) {
       editPayload.business_connection_id = businessConnectionId || prev.businessConnectionId;
     }
     const editRes = await tgJsonCall("editMessageText", editPayload);
     if (editRes.ok) {
-      botResponses.set(`${chatId}:${prev.botMessageId}`, stripToPlainText(formatted));
+      botResponses.set(`${chatId}:${prev.botMessageId}`, plainText);
+      if (withFeedback) {
+        await applyFeedbackMarkup(chatId, prev.botMessageId, plainText, null, businessConnectionId || prev.businessConnectionId);
+      }
       return prev.botMessageId;
     }
 
     delete editPayload.parse_mode;
-    editPayload.text = stripToPlainText(formatted).slice(0, 4000);
+    editPayload.text = plainText.slice(0, 4000);
     const plainEditRes = await tgJsonCall("editMessageText", editPayload);
     if (plainEditRes.ok) {
       botResponses.set(`${chatId}:${prev.botMessageId}`, editPayload.text);
@@ -235,7 +264,7 @@ async function sendOrEditHtml(chatId, userMessageId, htmlText, businessConnectio
   let res = await tgJsonCall("sendMessage", sendPayload);
   if (!res.ok) {
     delete sendPayload.parse_mode;
-    sendPayload.text = stripToPlainText(formatted).slice(0, 4000);
+    sendPayload.text = plainText.slice(0, 4000);
     res = await tgJsonCall("sendMessage", sendPayload);
     if (!res.ok) {
       console.error("sendMessage error:", res.status, await res.text());
@@ -247,15 +276,10 @@ async function sendOrEditHtml(chatId, userMessageId, htmlText, businessConnectio
   const botMessageId = data?.result?.message_id || null;
   if (botMessageId) {
     replyMap.set(mapKey, { botMessageId, businessConnectionId });
-    botResponses.set(`${chatId}:${botMessageId}`, stripToPlainText(formatted));
+    botResponses.set(`${chatId}:${botMessageId}`, plainText);
 
     if (withFeedback && !opts.replyMarkup) {
-      await tgJsonCall("editMessageReplyMarkup", {
-        chat_id: chatId,
-        message_id: botMessageId,
-        reply_markup: buildFeedbackKeyboard(chatId, botMessageId),
-        ...(businessConnectionId ? { business_connection_id: businessConnectionId } : {})
-      }).catch(() => {});
+      await applyFeedbackMarkup(chatId, botMessageId, plainText, null, businessConnectionId);
     }
   }
   return botMessageId;
@@ -577,7 +601,6 @@ export default async function handler(req, res) {
   try {
     const update = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
 
-    // Handle Inline Button Callbacks (👍, 👎, 📋, quick actions)
     if (update?.callback_query) {
       const cb = update.callback_query;
       const chatId = cb.message?.chat?.id;
@@ -590,12 +613,8 @@ export default async function handler(req, res) {
         const idNum = Number(targetId || msgId);
         if (chatId && idNum) {
           feedbackStore.set(`${chatId}:${idNum}`, vote);
-          await tgJsonCall("editMessageReplyMarkup", {
-            chat_id: chatId,
-            message_id: idNum,
-            reply_markup: buildFeedbackKeyboard(chatId, idNum, vote),
-            ...(bizId ? { business_connection_id: bizId } : {})
-          }).catch(() => {});
+          const storedText = botResponses.get(`${chatId}:${idNum}`) || stripToPlainText(cb.message?.text || "");
+          await applyFeedbackMarkup(chatId, idNum, storedText, vote, bizId);
         }
         await answerCallback(cb.id, vote === "up" ? "Thanks for the feedback" : "Noted, will improve");
         return res.status(200).json({ ok: true });
@@ -603,8 +622,20 @@ export default async function handler(req, res) {
 
       if (data.startsWith("cp:")) {
         const [, targetId] = data.split(":");
-        const plain = botResponses.get(`${chatId}:${targetId}`) || stripToPlainText(cb.message?.text || "");
-        await answerCallback(cb.id, plain ? plain.slice(0, 180) : "Long-press message to copy", Boolean(plain));
+        const idNum = Number(targetId || msgId);
+        const rawSource = botResponses.get(`${chatId}:${idNum}`) || stripToPlainText(cb.message?.text || "");
+        if (chatId && rawSource) {
+          await tgJsonCall("sendMessage", {
+            chat_id: chatId,
+            text: `📋 <b>Tap to copy:</b>\n<code>${escapeHtml(rawSource.slice(0, 3900))}</code>`,
+            parse_mode: "HTML",
+            reply_parameters: { message_id: idNum, allow_sending_without_reply: true },
+            ...(bizId ? { business_connection_id: bizId } : {})
+          });
+          await answerCallback(cb.id, "Copy box sent below");
+        } else {
+          await answerCallback(cb.id, "Long-press message to copy", true);
+        }
         return res.status(200).json({ ok: true });
       }
 
@@ -698,7 +729,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // 0) File / PDF / Code Generation
     const fileReq = parseFileRequest(rawText);
     if (fileReq) {
       await sendChatAction(chatId, "upload_document", businessConnectionId);
@@ -713,7 +743,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // 1) Image Edit
     const replyPhoto = msg.reply_to_message?.photo;
     const currentPhoto = msg.photo;
     const editMatch = rawText.match(/^\/edit(?:\s+(.*))?$/i);
@@ -729,7 +758,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // 2) Image Generate
     const imgMatch = rawText.match(/^\/img(?:\s+(.*))?$/i);
     const naturalImg = /^(generate|create|draw|make)\s+(an?\s+)?(image|photo|picture|logo|pic|tasveer)\b/i.test(rawText);
     if (imgMatch || naturalImg) {
@@ -745,7 +773,6 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true });
     }
 
-    // 3) Voice Analysis + Optional Voice Reply
     const audioObj = msg.voice || msg.audio;
     if (audioObj) {
       await sendChatAction(chatId, "record_voice", businessConnectionId);
@@ -768,7 +795,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // 4) Photo Analysis
     if (currentPhoto?.length) {
       await sendChatAction(chatId, "typing", businessConnectionId);
       const imgFile = await downloadTelegramFile(currentPhoto[currentPhoto.length - 1].file_id, "image/jpeg");
@@ -785,7 +811,6 @@ export default async function handler(req, res) {
       }
     }
 
-    // 5) Normal / Edited Text Chat
     if (!rawText) return res.status(200).json({ ok: true });
     const wantsVoice = voicePref.get(chatId) === true || /\b(voice|audio)\s*(reply|mein bolo|bhejo)\b/i.test(rawText);
     await sendChatAction(chatId, wantsVoice ? "record_voice" : "typing", businessConnectionId);
